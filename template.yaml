@@ -1,0 +1,291 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  inadyn-compatible Dynamic DNS service that updates Route53 A records.
+  Exposes a DynDNS v2 HTTP endpoint via API Gateway HTTP API, compatible
+  with UniFi/UCG-Fiber gateways and any inadyn-based DDNS client.
+
+# ── Parameters ──────────────────────────────────────────────────────────────
+Parameters:
+
+  HostedZoneId:
+    Type: String
+    Description: >
+      Route53 Hosted Zone ID that contains (or will contain) the DNS record.
+      Found in the Route53 console under "Hosted zones".
+    AllowedPattern: '[A-Z0-9]+'
+    ConstraintDescription: Must be a valid Route53 Hosted Zone ID (uppercase alphanumeric).
+
+  Hostname:
+    Type: String
+    Description: >
+      Fully qualified domain name to update (e.g. home.example.com).
+      Must belong to the specified hosted zone.
+
+  DnsRecordTtl:
+    Type: Number
+    Default: 60
+    Description: >
+      TTL in seconds for the DNS A record. Lower values propagate changes
+      faster but increase DNS query load.
+    MinValue: 1
+    MaxValue: 86400
+
+  DdnsUsername:
+    Type: String
+    Description: >
+      Username the DDNS client will use for HTTP Basic Auth.
+      Avoid characters that are special in JSON: double-quotes and backslashes.
+
+  DdnsPassword:
+    Type: String
+    Description: >
+      Password the DDNS client will use for HTTP Basic Auth.
+      Avoid characters that are special in JSON: double-quotes and backslashes.
+    NoEcho: true
+
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    Description: Number of days to retain logs in CloudWatch.
+    AllowedValues:
+      - 1
+      - 3
+      - 5
+      - 7
+      - 14
+      - 30
+      - 60
+      - 90
+      - 120
+      - 150
+      - 180
+      - 365
+      - 400
+      - 545
+      - 731
+
+# ── Console grouping ─────────────────────────────────────────────────────────
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: DNS Configuration
+        Parameters:
+          - HostedZoneId
+          - Hostname
+          - DnsRecordTtl
+      - Label:
+          default: DDNS Client Authentication
+        Parameters:
+          - DdnsUsername
+          - DdnsPassword
+      - Label:
+          default: Operational
+        Parameters:
+          - LogRetentionDays
+    ParameterLabels:
+      HostedZoneId:
+        default: Route53 Hosted Zone ID
+      Hostname:
+        default: DNS Hostname to Manage
+      DnsRecordTtl:
+        default: DNS Record TTL (seconds)
+      DdnsUsername:
+        default: DDNS Username
+      DdnsPassword:
+        default: DDNS Password
+      LogRetentionDays:
+        default: Log Retention (days)
+
+# ── Resources ────────────────────────────────────────────────────────────────
+Resources:
+
+  # ── CloudWatch Log Group ───────────────────────────────────────────────────
+  # Created explicitly so we can control retention. DeletionPolicy: Retain
+  # preserves historical IP-change logs even if the stack is deleted.
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-ddns'
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ── Secrets Manager ────────────────────────────────────────────────────────
+  # Stores the DDNS username and password used by get_credentials() in the
+  # Lambda handler. The Lambda IAM policy restricts access to this secret only.
+  DdnsCredentials:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/ddns-credentials'
+      Description: !Sub 'DDNS client credentials for stack ${AWS::StackName} (${Hostname})'
+      SecretString: !Sub '{"username":"${DdnsUsername}","password":"${DdnsPassword}"}'
+
+  # ── IAM Role ───────────────────────────────────────────────────────────────
+  # Least-privilege role scoped to:
+  #   - Its own CloudWatch log group
+  #   - Its own Secrets Manager secret
+  #   - Route53 changes within the target hosted zone only
+  #
+  # Note: route53:ChangeResourceRecordSetsNormalizedRecordNames is a valid
+  # IAM condition key but is unreliable in practice — the context key is not
+  # consistently populated by Route53 in all evaluation paths, causing
+  # ForAllValues:StringEquals to silently deny the request. The hosted zone
+  # resource scope combined with hostname validation in the Lambda handler
+  # provides equivalent defense-in-depth without the condition.
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LambdaLogGroup.Arn
+
+        - PolicyName: SecretsManagerRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DdnsCredentials
+
+        - PolicyName: Route53DnsUpdate
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Scoped to the target hosted zone. The Lambda handler enforces
+              # the per-hostname restriction at the application layer.
+              - Sid: ChangeZoneRecords
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub 'arn:aws:route53:::hostedzone/${HostedZoneId}'
+              # ListResourceRecordSets is needed to read the current A record
+              # value before deciding whether an update is required.
+              - Sid: ListZoneRecords
+                Effect: Allow
+                Action: route53:ListResourceRecordSets
+                Resource: !Sub 'arn:aws:route53:::hostedzone/${HostedZoneId}'
+
+  # ── Lambda Function ────────────────────────────────────────────────────────
+  DdnsFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-ddns'
+      Description: !Sub 'inadyn-compatible DDNS endpoint managing ${Hostname}'
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      # "aws cloudformation package" replaces this local path with an
+      # S3 reference before deployment.
+      Code: ./lambda/
+      Timeout: 30
+      MemorySize: 128
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref LambdaLogGroup
+      Environment:
+        Variables:
+          ROUTE53_ZONE_ID: !Ref HostedZoneId
+          DDNS_HOSTNAME: !Ref Hostname
+          DNS_TTL: !Ref DnsRecordTtl
+          SECRET_NAME: !Ref DdnsCredentials
+
+  # ── API Gateway HTTP API ───────────────────────────────────────────────────
+  # HTTP API (v2) is used instead of Lambda Function URL because Lambda
+  # Function URL public access (AuthType: NONE) requires a resource-based
+  # policy with a lambda:FunctionUrlAuthType condition key that is not
+  # reliably set in the IAM evaluation context for anonymous callers,
+  # resulting in a 403 even with a correctly configured policy.
+  # API Gateway HTTP API provides a clean public HTTPS endpoint without
+  # any resource-based policy requirements on the Lambda function itself.
+  DdnsApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-ddns'
+      Description: !Sub 'inadyn-compatible DDNS endpoint for ${Hostname}'
+      ProtocolType: HTTP
+
+  DdnsApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref DdnsApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub
+        - 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations'
+        - FunctionArn: !GetAtt DdnsFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  DdnsApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref DdnsApi
+      RouteKey: 'GET /nic/update'
+      Target: !Sub 'integrations/${DdnsApiIntegration}'
+
+  DdnsApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref DdnsApi
+      StageName: '$default'
+      AutoDeploy: true
+
+  # Allow API Gateway to invoke the Lambda function.
+  # SourceArn is scoped to this specific API and route for least privilege.
+  DdnsApiLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt DdnsFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DdnsApi}/*/*/nic/update'
+
+# ── Outputs ──────────────────────────────────────────────────────────────────
+Outputs:
+
+  DdnsUpdateUrl:
+    Description: >
+      Full DDNS update URL. For reference only — your DDNS client constructs
+      this URL automatically from the Server hostname and the path /nic/update.
+    Value: !Sub 'https://${DdnsApi}.execute-api.${AWS::Region}.amazonaws.com/nic/update'
+
+  DdnsServer:
+    Description: >
+      Value to paste verbatim into the "Server" field of your DDNS client.
+      Includes the full path and inadyn token placeholders (%h = hostname, %i = IP).
+      UniFi/UCG-Fiber inadyn does not append /nic/update automatically — the
+      complete path must be present in the Server field.
+    Value: !Sub '${DdnsApi}.execute-api.${AWS::Region}.amazonaws.com/nic/update?hostname=%h&myip=%i'
+
+  ManagedHostname:
+    Description: DNS hostname managed by this stack.
+    Value: !Ref Hostname
+
+  HostedZoneId:
+    Description: Route53 Hosted Zone ID being managed.
+    Value: !Ref HostedZoneId
+
+  SecretArn:
+    Description: >
+      ARN of the Secrets Manager secret holding DDNS credentials.
+      Rotate credentials here without redeploying the stack.
+    Value: !Ref DdnsCredentials
+
+  LogGroupName:
+    Description: CloudWatch Log Group name for DDNS request history.
+    Value: !Ref LambdaLogGroup
