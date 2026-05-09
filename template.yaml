@@ -195,6 +195,8 @@ Resources:
       # S3 reference before deployment.
       Code: ./lambda/
       Timeout: 30
+      Architectures: 
+        - arm64
       MemorySize: 128
       LoggingConfig:
         LogFormat: Text
